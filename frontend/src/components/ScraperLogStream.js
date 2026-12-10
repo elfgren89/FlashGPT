@@ -1,64 +1,69 @@
-// File: frontend/src/components/ScraperLogStream.js
-import React, { useEffect, useState, useRef } from "react";
-import "./ScraperLogStream.css"; // Se till att CSS-filen importeras
+import React, { useEffect, useRef, useState } from "react";
+import { API_BASE_URL } from "../api";
+import TerminalActivity from "./TerminalActivity";
 
-// Hämta API-bas URL från miljövariabeln
-const API_BASE_URL = process.env.REACT_APP_API_BASE_URL;
-
-const ScraperLogStream = ({ forumUrl, interval, maxPages, onResult }) => {
+export default function ScraperLogStream({ job, active, onFinish }) {
   const [lines, setLines] = useState([]);
-  const [isComplete, setIsComplete] = useState(false);
-  const logContainerRef = useRef(null); // Ref för auto-scroll
+  const logContainerRef = useRef(null);
 
   useEffect(() => {
-    if (isComplete) return; // Avbryt om skrapningen är klar
+    if (!active) return;
 
-    const params = new URLSearchParams({ url: forumUrl, interval, maxPages });
-    const es = new EventSource(`${API_BASE_URL}/scrape-stream?${params.toString()}`);
-
-    es.onmessage = (event) => {
-      setLines((prev) => [...prev, event.data]);
+    setLines([]);
+    const params = new URLSearchParams({ url: job.forumUrl, interval: job.interval, maxPages: job.maxPages });
+    const connection = new EventSource(`${API_BASE_URL}/scrape-stream?${params}`);
+    let closed = false;
+    const finish = (result, error) => {
+      if (closed) return;
+      closed = true;
+      connection.close();
+      if (error) setLines((previous) => [...previous, error]);
+      onFinish(result, error);
     };
 
-    es.addEventListener("result", (event) => {
-      const result = JSON.parse(event.data);
-      setLines((prev) => [...prev, "--- Skrapning avslutad ---"]);
-      onResult(result);
-      setIsComplete(true);
-      es.close();
-    });
-
-    es.onerror = (err) => {
-      if (!isComplete) {
-        console.error("SSE error:", err);
-        es.close();
+    connection.onmessage = (event) => {
+      setLines((previous) => [...previous, event.data]);
+    };
+    connection.addEventListener("result", (event) => {
+      let result;
+      try {
+        result = JSON.parse(event.data);
+      } catch {
+        finish(null, "Servern skickade ett oläsligt resultat.");
+        return;
       }
-    };
-
+      finish(result);
+    });
+    connection.addEventListener("scrape-error", (event) => {
+      let message = "Kunde inte hämta tråden.";
+      try {
+        message = JSON.parse(event.data).error || message;
+      } catch {
+        // Use the default message for an invalid response.
+      }
+      finish(null, message);
+    });
+    connection.onerror = () => finish(null, "Anslutningen till hämtningen bröts. Försök igen.");
     return () => {
-      es.close();
+      closed = true;
+      connection.close();
     };
-  }, [forumUrl, interval, maxPages, onResult, isComplete]);
+  }, [job, active, onFinish]);
 
-  // Auto-scroll i loggfönstret
   useEffect(() => {
-    if (logContainerRef.current) {
-      logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
-    }
+    const container = logContainerRef.current;
+    container.scrollTop = container.scrollHeight;
   }, [lines]);
 
   return (
-    <div className="scraper-log-container">
-      <h2 className="scraper-log-title">Skraplogg</h2>
-      <div className="scraper-log-content" ref={logContainerRef}>
-        {lines.map((line, idx) => (
-          <div key={idx} className="scraper-log-line">
-            {line}
-          </div>
-        ))}
-      </div>
-    </div>
+    <>
+      <TerminalActivity message={active ? lines.at(-1) || "Kontaktar Flashback…" : ""} />
+      <details className="disclosure scraper-log">
+        <summary>Hämtningslogg</summary>
+        <div className="scraper-log-content" ref={logContainerRef} tabIndex={0} aria-label="Hämtningslogg">
+          {lines.map((line, index) => <div key={index}>{line}</div>)}
+        </div>
+      </details>
+    </>
   );
-};
-
-export default ScraperLogStream;
+}

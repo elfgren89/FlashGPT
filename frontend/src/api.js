@@ -1,28 +1,17 @@
-// File: frontend/src/api.js
-import axios from "axios";
+export const PUBLIC_BASE = (process.env.PUBLIC_URL || "").replace(/\/$/, "");
+export const API_BASE_URL = (process.env.REACT_APP_API_BASE_URL || `${PUBLIC_BASE}/api`).replace(/\/$/, "");
 
-// Använd miljövariabeln. Se till att du har skapat en .env-fil med REACT_APP_API_BASE_URL.
-const API_BASE_URL = process.env.REACT_APP_API_BASE_URL;
-
-export async function scrapeForum(url, interval, maxPages) {
-  const params = { url, interval };
-  if (maxPages) params.maxPages = maxPages;
-  const response = await axios.get(`${API_BASE_URL}/scrape`, { params });
-  return response.data;
-}
-
-export async function analyzeTextAPI(text, question = "") {
-  const response = await fetch(`${API_BASE_URL}/analyze`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json;charset=utf-8" },
-    body: JSON.stringify({ text, question }),
-  });
-  
-  const data = await response.json();
-  
-  if (!data.result) {
-    throw new Error(data.error || "Inget analysresultat returnerades");
+export async function requestApi(path, options) {
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, options);
+  } catch (error) {
+    if (error.name === "AbortError") throw error;
+    throw new Error("Kunde inte ansluta till FlashGPTs server.");
   }
-  
-  return data.result;
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    throw new Error(data?.error || `Kunde inte läsa svaret från servern (HTTP ${response.status}).`);
+  }
+  return data;
 }

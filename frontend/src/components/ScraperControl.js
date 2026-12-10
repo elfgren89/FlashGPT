@@ -1,187 +1,54 @@
-// File: frontend/src/components/ScraperControl.js
 import React from "react";
 import ForumUrlInput from "./ForumUrlInput";
-import Spinner from "./Spinner";
 
-const ScraperControl = ({
-  forumUrl,
-  setForumUrl,
-  fetchThreadInfo,
-  loadingPageCount,
-  pageCount,
-  threadTitle,
-  estimatedPosts,
-  scrapeInterval,
-  setScrapeInterval,
-  maxPages,
-  setMaxPages,
-  handleScrape,
-  sseActive,
-}) => {
-  // Knappen ska vara inaktiv om SSE är aktiv eller om trådinformation inte är hämtad (pageCount är null)
-  const isScrapeDisabled = sseActive || pageCount === null;
-
-  // Stilen för knappen ändras beroende på dess status
-  const scrapeButtonStyle = {
-    width: "100%",
-    padding: "12px",
-    fontSize: "16px",
-    backgroundColor: isScrapeDisabled ? "#333" : "#00ff00", // Mörkgrå om inaktiv, grön om aktiv
-    color: "#000",
-    border: "none",
-    borderRadius: "4px",
-    cursor: isScrapeDisabled ? "default" : "pointer",
-  };
-
+export default function ScraperControl({
+  forumUrl, setForumUrl, scrapeInterval, setScrapeInterval, maxPages, setMaxPages,
+  summarize, setSummarize, handleScrape, busy, onCancel,
+}) {
   return (
-    <div
-      style={{
-        margin: "30px auto",
-        maxWidth: "650px",
-        backgroundColor: "#111",
-        padding: "20px",
-        borderRadius: "8px",
-        boxShadow: "0 0 10px #00ff00",
-        boxSizing: "border-box",
-        width: "100%",
-      }}
-    >
-      <ForumUrlInput
-        value={forumUrl}
-        onChange={setForumUrl}
-        placeholder="Ange forumtrådens URL (t.ex. https://www.flashback.org/t3656554)"
-        onSelect={(selectedUrl) => setForumUrl(selectedUrl)}
-      />
-      <button
-        onClick={fetchThreadInfo}
-        style={{
-          width: "100%",
-          padding: "12px",
-          fontSize: "16px",
-          backgroundColor: "#00ff00",
-          color: "#000",
-          border: "none",
-          borderRadius: "4px",
-          marginBottom: "10px",
-        }}
-        disabled={loadingPageCount || !forumUrl}
-      >
-        {loadingPageCount ? "Hämtar trådinformation..." : "Hämta trådinformation"}
-      </button>
-      {loadingPageCount && (
-        <div style={{ textAlign: "center", marginBottom: "10px" }}>
-          <Spinner />
-        </div>
-      )}
-      {pageCount !== null && (
-        <div
-          style={{
-            marginBottom: "10px",
-            textAlign: "center",
-            color: "#00ff00",
-            fontSize: "16px",
-          }}
-        >
-          <div>
-            <strong>Trådtitel:</strong> {threadTitle || "Okänt"}
-          </div>
-          <div>
-            <strong>Antal sidor:</strong> {pageCount}
-          </div>
-          {estimatedPosts && (
-            <div>
-              <strong>Inlägg:</strong> ca {estimatedPosts}
-            </div>
+    <section className="panel command-panel" aria-labelledby="command-heading">
+      <h2 id="command-heading">Hämta en Flashback-tråd</h2>
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        handleScrape();
+      }}>
+        <ForumUrlInput value={forumUrl} onChange={setForumUrl} disabled={busy}>
+          {onCancel ? (
+            <button type="button" className="secondary-button cancel-button" onClick={onCancel}>Avbryt hämtningen</button>
+          ) : (
+            <button className="primary-button" disabled={busy || !forumUrl.trim()}>
+              {summarize ? "Hämta och sammanfatta" : "Hämta inlägg"}
+            </button>
           )}
-        </div>
-      )}
-      {/* Inställningar för skrapning */}
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          marginBottom: "10px",
-          gap: "10px",
-          flexWrap: "wrap",
-        }}
-      >
-        <label
-          style={{
-            flex: "1",
-            minWidth: "120px",
-            display: "flex",
-            flexDirection: "column",
-          }}
-        >
-          <span style={{ color: "#00ff00", marginBottom: "4px" }}>Skrapa</span>
-          <select
-            value={scrapeInterval}
-            onChange={(e) => setScrapeInterval(e.target.value)}
-            style={{
-              width: "100%",
-              padding: "6px",
-              backgroundColor: "#222",
-              border: "1px solid #00ff00",
-              borderRadius: "4px",
-              color: "#00ff00",
-              boxSizing: "border-box",
-            }}
-          >
-            <option value="1">Varje sida</option>
-            <option value="2">Varannan sida</option>
-            <option value="5">Var 5:e sida</option>
-            <option value="10">Var 10:e sida</option>
-            <option value="50">Var 50:e sida</option>
-            <option value="100">Var 100:e sida</option>
-            <option value="200">Var 200:e sida</option>
-            <option value="500">Var 500:e sida</option>
-            <option value="1000">Var 1000:e sida</option>
-          </select>
-        </label>
-        <label
-          style={{
-            flex: "1",
-            minWidth: "120px",
-            display: "flex",
-            flexDirection: "column",
-          }}
-        >
-          <span style={{ color: "#00ff00", marginBottom: "4px" }}>
-            Max sidor:
-          </span>
-          <select
-            value={maxPages}
-            onChange={(e) => setMaxPages(e.target.value)}
-            style={{
-              width: "100%",
-              padding: "6px",
-              backgroundColor: "#222",
-              border: "1px solid #00ff00",
-              borderRadius: "4px",
-              color: "#00ff00",
-              boxSizing: "border-box",
-            }}
-          >
-            <option value="10">10</option>
-            <option value="20">20</option>
-            <option value="50">50</option>
-            <option value="100">100</option>
-            <option value="200">200</option>
-            <option value="500">500</option>
-            <option value="1000">1000</option>
-            <option value="">Alla</option>
-          </select>
-        </label>
-      </div>
-      <button
-        onClick={handleScrape}
-        style={scrapeButtonStyle}
-        disabled={isScrapeDisabled}
-      >
-        {sseActive ? "Skrapar..." : "Skrapa"}
-      </button>
-    </div>
+        </ForumUrlInput>
+        <details className="scrape-settings disclosure">
+          <summary>Hämtningsinställningar <span>{maxPages ? `max ${maxPages} sidor` : "alla sidor"}</span></summary>
+          <div className="scrape-options">
+            <label>
+              Max antal sidor
+              <select value={maxPages} disabled={busy} onChange={(event) => setMaxPages(event.target.value)}>
+                {[1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].map((limit) =>
+                  <option key={limit} value={limit}>{limit}</option>)}
+                <option value="">Alla</option>
+              </select>
+            </label>
+            <label>
+              Sidintervall
+              <select value={scrapeInterval} disabled={busy} onChange={(event) => setScrapeInterval(event.target.value)}>
+                <option value="1">Varje sida</option>
+                <option value="2">Varannan sida</option>
+                {[5, 10, 50, 100, 200, 500, 1000].map((interval) =>
+                  <option key={interval} value={interval}>Var {interval}:e sida</option>)}
+              </select>
+            </label>
+          </div>
+          <label className="check-option">
+            <input type="checkbox" checked={summarize} disabled={busy}
+              onChange={(event) => setSummarize(event.target.checked)} />
+            Sammanfatta automatiskt
+          </label>
+        </details>
+      </form>
+    </section>
   );
-};
-
-export default ScraperControl;
+}

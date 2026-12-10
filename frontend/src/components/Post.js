@@ -1,45 +1,42 @@
-/* File: frontend/src/components/Post.js */
 import React, { useState } from "react";
 
-function Post({ post }) {
+export default function Post({ post, showFull = false }) {
   const [expanded, setExpanded] = useState(false);
-  const toggleExpanded = () => setExpanded(!expanded);
   const previewLength = 200;
-  const contentPreview = post.content.length > previewLength
-    ? post.content.substring(0, previewLength) + "..."
-    : post.content;
+  const parts = post.parts ?? [{
+    type: "text",
+    text: post.content.replace(/\r\n?/g, "\n").replace(/\n(?:[^\S\n]*\n)+/g, "\n\n").trim(),
+  }];
+  const long = parts.some(({ text }) => text.length > previewLength);
 
   return (
-    <div style={{
-      margin: "0 auto",
-      maxWidth: "630px",
-      border: "1px solid #00ff00",
-      padding: "10px",
-      marginBottom: "10px",
-      backgroundColor: "#111",
-      borderRadius: "4px"
-    }}>
-      <strong>Inlägg {post.postNumber} (Sida {post.page})</strong>
-      <p style={{ whiteSpace: "pre-wrap" }}>
-        {expanded ? post.content : contentPreview}
-      </p>
-      {post.content.length > previewLength && (
-        <button
-          onClick={toggleExpanded}
-          style={{
-            padding: "4px 8px",
-            backgroundColor: "#00ff00",
-            color: "#000",
-            border: "none",
-            borderRadius: "4px",
-            marginTop: "8px"
-          }}
-        >
-          {expanded ? "Visa mindre" : "Visa mer"}
+    <article className="forum-post">
+      <h4>Inlägg {post.postNumber} <span>Sida {post.page}</span></h4>
+      {parts.map(({ type, author, text }, index) => {
+        const visibleText = text.length > previewLength && !expanded && !showFull
+          ? text.slice(0, previewLength).trimEnd() + "…"
+          : text;
+        if (type === "quote") {
+          return (
+            <blockquote className="post-quote" key={index}>
+              <div className="post-part-label">{author ? <>Citat från <strong>{author}</strong></> : "Citat"}</div>
+              <p>{visibleText}</p>
+            </blockquote>
+          );
+        }
+        return (
+          <div className="post-own-text" key={index}>
+            {parts[index - 1]?.type === "quote" && <div className="post-part-label">Svar</div>}
+            <p>{visibleText}</p>
+          </div>
+        );
+      })}
+      {long && !showFull && (
+        <button className="text-button" type="button" aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}>
+          {expanded ? "Visa mindre" : "Visa hela inlägget"}
         </button>
       )}
-    </div>
+    </article>
   );
 }
-
-export default Post;

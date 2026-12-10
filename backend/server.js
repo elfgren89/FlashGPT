@@ -1,188 +1,135 @@
-/* File: backend/server.js */
-require("dotenv").config();
+const path = require("node:path");
+require("dotenv").config({ path: path.join(__dirname, ".env") });
+
 const express = require("express");
 const cors = require("cors");
-const rateLimit = require('express-rate-limit');
-const scraper = require("./scraper");
+const rateLimit = require("express-rate-limit");
+const { normalizeThreadUrl, fetchThreadInfo, scrapeForumThread } = require("./scraper");
+const { getPopularThreads } = require("./popularThreadsScraper");
 const { countTokensAndCost } = require("./tokenCounter");
 const { analyzeText } = require("./model");
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const frontendBuild = path.join(__dirname, "../frontend/build");
+const allowedOrigins = ["http://localhost:3000", "http://127.0.0.1:3000"];
+if (process.env.FRONTEND_URL) allowedOrigins.push(process.env.FRONTEND_URL);
 
-// Rate limiting middleware
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // limit each IP to 100 requests per windowMs
-  message: 'För många förfrågningar från denna IP, försök igen senare.',
-  standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
-  legacyHeaders: false, // Disable the `X-RateLimit-*` headers
-});
-
-// Apply rate limiter to all requests
-app.use(limiter);
-
-// Öka JSON‑parsinggränsen om du hanterar stora payloads
-app.use(express.json({ limit: "100mb" }));
-
-// Sätt Content-Type med UTF-8 för att säkerställa att åäö visas korrekt
-app.use((req, res, next) => {
-  if (req.path.startsWith('/api')) {
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-  }
-  next();
-});
-
-app.use(cors({
-  origin: "*",// eller "*"
-  methods: ["GET", "POST", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-  credentials: true // om du använder cookies/sessions
+app.use("/api", cors({ origin: allowedOrigins }));
+app.get("/api/health", (req, res) => res.type("text").send("OK"));
+app.use("/api", rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  message: { error: "För många förfrågningar. Försök igen senare." },
+  standardHeaders: true,
+  legacyHeaders: false,
 }));
 
-// -------------------------
-// Vanlig REST-endpoint
-// -------------------------
-app.get("/api/scrape", async (req, res) => {
-  const forumUrl = req.query.url;
-  const interval = req.query.interval ? parseInt(req.query.interval, 10) : 1;
-  const maxPages = req.query.maxPages ? parseInt(req.query.maxPages, 10) : null;
-
-  if (!forumUrl) {
-    return res.status(400).json({ error: "Parameter 'url' saknas" });
-  }
-
-  try {
-    const result = await scraper.scrapeForumThread(forumUrl, interval, 2000, maxPages);
-    const posts = result.posts;
-    const fullText = posts.map((p) => p.content).join("\n\n");
-    const tokenInfo = countTokensAndCost(fullText);
-    res.json({ posts, fullText, tokenInfo, logMessages: result.logMessages });
-  } catch (error) {
-    console.error("Fel vid skrapning:", error);
-    res.status(500).json({ error: "Fel vid skrapning" });
-  }
-});
-
-// -------------------------
-// SSE-endpoint: Strömmar loggmeddelanden i realtid
-// -------------------------
-app.get("/api/scrape-stream", async (req, res) => {
-  const forumUrl = req.query.url;
-  const interval = req.query.interval ? parseInt(req.query.interval, 10) : 1;
-  const maxPages = req.query.maxPages ? parseInt(req.query.maxPages, 10) : null;
-
-  if (!forumUrl) {
-    res.status(400).json({ error: "Parameter 'url' saknas" });
-    return;
-  }
-
-  // Sätt upp SSE-headrar
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache",
-    Connection: "keep-alive",
-  });
-  res.flushHeaders();
-
-  // Callback för att skicka loggar direkt till klienten
-  const logCallback = (msg) => {
-    if (msg !== undefined && msg !== null) {
-      res.write(`data: ${msg}\n\n`);
+function withRequest(handler) {
+  return async (req, res, next) => {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    res.once("close", abort);
+    try {
+      await handler(req, res, controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) next(error);
+    } finally {
+      res.off("close", abort);
     }
+  };
+}
+
+function scrapeOptions(query) {
+  const url = normalizeThreadUrl(query.url);
+  const interval = query.interval === undefined ? 1 : Number(query.interval);
+  const maxPages = query.maxPages === undefined || query.maxPages === "" ? null : Number(query.maxPages);
+  const isPositiveInteger = (input, value) =>
+    typeof input === "string" && /^\d+$/.test(input) && Number.isSafeInteger(value) && value > 0;
+  if ((query.interval !== undefined && !isPositiveInteger(query.interval, interval)) ||
+      (maxPages !== null && !isPositiveInteger(query.maxPages, maxPages))) {
+    throw Object.assign(new Error("Sidintervall och sidgräns måste vara positiva heltal."), { status: 400 });
+  }
+  return { url, interval, maxPages };
+}
+
+async function scrape(query, signal, onLog) {
+  const { url, interval, maxPages } = query;
+  const result = await scrapeForumThread(url, interval, 1000, maxPages, onLog, signal);
+  const fullText = result.posts.map((post) => post.content).join("\n\n");
+  return { ...result, fullText, tokenInfo: countTokensAndCost(fullText) };
+}
+
+app.get("/api/scrape", withRequest(async (req, res, signal) => {
+  res.json(await scrape(scrapeOptions(req.query), signal));
+}));
+
+app.get("/api/scrape-stream", withRequest(async (req, res, signal) => {
+  const options = scrapeOptions(req.query);
+  res.set({
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    "X-Accel-Buffering": "no",
+  });
+  res.write(": ansluten\n\n");
+  const send = (event, data) => {
+    if (!signal.aborted) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
   try {
-    const result = await scraper.scrapeForumThread(forumUrl, interval, 2000, maxPages, logCallback);
-    const posts = result.posts;
-    const fullText = posts.map((p) => p.content).join("\n\n");
-    const tokenInfo = countTokensAndCost(fullText);
-    // Skicka ett sista SSE-event med hela resultatet
-    res.write(
-      `event: result\ndata: ${JSON.stringify({ posts, fullText, tokenInfo, logMessages: result.logMessages })}\n\n`
-    );
-    res.end();
-  } catch (error) {
-    res.write(`data: Fel vid skrapning: ${error.message}\n\n`);
-    res.end();
-  }
-});
-
-// -------------------------
-// Endpoint: Analysera text / ställ en fråga
-// -------------------------
-app.post("/api/analyze", async (req, res) => {
-  const { text, question } = req.body;
-  
-  if (!text) {
-    return res.status(400).json({ error: "Text saknas i förfrågan" });
-  }
-
-  try {
-    const analysisResult = await analyzeText({ text, question });
-    
-    // Ensure we have valid content
-    if (!analysisResult) {
-      return res.status(500).json({ error: "Inget analysresultat genererades" });
-    }
-
-    // Send response with explicit structure
-    res.json({
-      result: analysisResult,
-      status: "success"
+    const result = await scrape(options, signal, (line) => {
+      if (!signal.aborted) res.write(line.split(/\r?\n|\r/).map((part) => `data: ${part}\n`).join("") + "\n");
     });
-
+    send("result", result);
   } catch (error) {
-    console.error("Fel vid analys:", error);
-    res.status(500).json({ error: "Fel vid analys" });
+    send("scrape-error", { error: error.publicMessage || "Fel vid skrapning." });
+  } finally {
+    if (!signal.aborted) res.end();
   }
-});
+}));
 
-/* File: backend/server.js */
-const { fetchThreadInfo } = require("./scraper");
+app.get("/api/page-count", withRequest(async (req, res, signal) => {
+  const info = await fetchThreadInfo(req.query.url, signal);
+  res.json({ ...info, estimatedPosts: info.maxPageCount * 12 });
+}));
 
-app.get("/api/page-count", async (req, res) => {
-  const forumUrl = req.query.url;
-  if (!forumUrl) {
-    return res.status(400).json({ error: "Parameter 'url' saknas" });
+app.get("/api/popular-threads", withRequest(async (req, res, signal) => {
+  res.json({ threads: await getPopularThreads(signal) });
+}));
+
+app.post("/api/analyze", express.json({ limit: "2mb" }), withRequest(async (req, res, signal) => {
+  const { text, question } = req.body ?? {};
+  if (typeof text !== "string" || !text.trim() ||
+      (question !== undefined && (typeof question !== "string" || question.length > 2000))) {
+    return res.status(400).json({ error: "Ange trådtext och en eventuell fråga på högst 2 000 tecken." });
   }
-  try {
-    const { maxPageCount, threadTitle } = await fetchThreadInfo(forumUrl);
-    // Estimate the number of posts, assuming each full page contains 12 posts.
-    const estimatedPosts = maxPageCount * 12;
-    res.json({ maxPageCount, threadTitle, estimatedPosts });
-  } catch (error) {
-    console.error("Fel vid hämtning av trådinformation:", error.message);
-    res.status(500).json({ error: "Fel vid hämtning av trådinformation" });
+  if (text.length > 200000) {
+    return res.status(413).json({ error: "Trådtexten är för lång. Hämta färre sidor och försök igen." });
   }
+  const result = await analyzeText({ text, question, signal });
+  res.json({ result, status: "success" });
+}));
+
+app.use("/api", (req, res) => res.status(404).json({ error: "API-rutten finns inte." }));
+app.use(express.static(frontendBuild));
+app.get("*", (req, res) => res.sendFile(path.join(frontendBuild, "index.html")));
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  if (error.retryAfter) res.set("Retry-After", String(error.retryAfter));
+  const status = error.status || (error.name === "TimeoutError" ? 504 : 500);
+  const message = error.publicMessage || {
+    400: error.type === "entity.parse.failed" ? "Ogiltig JSON." : error.message,
+    404: "Sidan finns inte.",
+    413: "Förfrågan är för stor.",
+    504: "Tjänsten svarade inte i tid. Försök igen senare.",
+  }[status] || "Ett oväntat fel uppstod.";
+  if (status === 500) console.error(error.name, error.code || error.cause?.code || "");
+  res.status(status).json({ error: message });
 });
 
-// New endpoint for popular threads
-const { getPopularThreads } = require("./popularThreadsScraper");
-app.get('/api/popular-threads', async (req, res) => {
-  try {
-    const threads = await getPopularThreads();
-    res.json({ threads });
-  } catch (error) {
-    console.error('Error:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
+if (require.main === module) {
+  const port = Number(process.env.PORT || 5000);
+  app.listen(port, process.env.FLASHGPT_HOST || "127.0.0.1", () => console.log(`FlashGPT lyssnar på port ${port}.`));
+}
 
-app.get("/api/health", (req, res) => {
-  res.status(200).send("OK");
-});
-
-const path = require('path');
-
-// Serve static files from the React app
-app.use(express.static(path.join(__dirname, '../frontend/build')));
-
-// The "catchall" handler: for any request that doesn't
-// match one above, send back React's index.html file.
-app.get('*', (req, res) => {
-  res.sendFile(path.join(__dirname, '../frontend/build', 'index.html'));
-});
-
-
-app.listen(5000, "0.0.0.0", () => console.log("Server running on port 5000"));
+module.exports = app;

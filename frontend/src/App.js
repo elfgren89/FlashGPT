@@ -1,155 +1,143 @@
-// File: frontend/src/App.js
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import ForumThread from "./components/ForumThread";
 import AnalysisPanel from "./components/AnalysisPanel";
 import ScraperLogStream from "./components/ScraperLogStream";
-import ScraperControl from "./components/ScraperControl"; // Importera den nya komponenten
-import Spinner from "./components/Spinner";
-
-// Hämta API-bas URL från miljövariabeln
-const API_BASE_URL = process.env.REACT_APP_API_BASE_URL;
+import ScraperControl from "./components/ScraperControl";
+import { PUBLIC_BASE, requestApi } from "./api";
 
 function App() {
   const [forumUrl, setForumUrl] = useState("");
   const [scrapeInterval, setScrapeInterval] = useState("1");
-  const [maxPages, setMaxPages] = useState("");
-  const [pageCount, setPageCount] = useState(null);
-  const [threadTitle, setThreadTitle] = useState("");
-  const [estimatedPosts, setEstimatedPosts] = useState(null);
-  const [scrapeResult, setScrapeResult] = useState(null);
-  const [analysisResult, setAnalysisResult] = useState("");
+  const [maxPages, setMaxPages] = useState("10");
+  const [summarize, setSummarize] = useState(true);
+  const [job, setJob] = useState(null);
   const [sseActive, setSseActive] = useState(false);
-  const [scrapeLogs, setScrapeLogs] = useState("");
-  const [loadingAnalyze, setLoadingAnalyze] = useState(false);
-  const [loadingPageCount, setLoadingPageCount] = useState(false);
+  const [scrapeResult, setScrapeResult] = useState(null);
+  const [summary, setSummary] = useState("");
+  const [answer, setAnswer] = useState(null);
+  const [pendingAnalysis, setPendingAnalysis] = useState("");
+  const [analysisError, setAnalysisError] = useState(null);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
+  const analysisRequest = useRef(null);
+  const resultHeading = useRef(null);
 
-  // Steg 1: Hämta trådinformation (antal sidor, titel, uppskattade inlägg)
-  const fetchThreadInfo = async () => {
-    if (!forumUrl) return;
-    setLoadingPageCount(true);
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/page-count?url=${encodeURIComponent(forumUrl)}`
-      );
-      const data = await response.json();
-      setPageCount(data.maxPageCount);
-      setThreadTitle(data.threadTitle);
-      setEstimatedPosts(data.estimatedPosts);
-    } catch (error) {
-      console.error("Fel vid hämtning av trådinformation:", error);
-    } finally {
-      setLoadingPageCount(false);
+  useEffect(() => () => analysisRequest.current?.abort(), []);
+
+  useEffect(() => {
+    if (scrapeResult) resultHeading.current?.focus();
+  }, [scrapeResult]);
+
+  const analyze = useCallback(async (result, question = "") => {
+    if (!result?.posts.length || analysisRequest.current) return;
+    const mode = question.trim() ? "question" : "summary";
+    const text = result.posts.map((post) =>
+      `Inlägg ${post.postNumber}, sida ${post.page}\n${post.content}`).join("\n\n");
+    if (text.length > 200000) {
+      setAnalysisError({ mode, message: "Trådtexten är för lång. Hämta färre sidor och försök igen." });
+      return;
     }
-  };
+    const request = new AbortController();
+    analysisRequest.current = request;
+    setPendingAnalysis(mode);
+    setAnalysisError(null);
+    try {
+      const data = await requestApi("/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, question }),
+        signal: request.signal,
+      });
+      if (request.signal.aborted) return;
+      if (mode === "question") setAnswer({ question, text: data.result });
+      else setSummary(data.result);
+    } catch (error) {
+      if (!request.signal.aborted) setAnalysisError({ mode, message: error.message });
+    } finally {
+      if (!request.signal.aborted) {
+        analysisRequest.current = null;
+        setPendingAnalysis("");
+      }
+    }
+  }, []);
 
-  // Steg 2: Starta skrapning efter att trådinformation har hämtats
   const handleScrape = () => {
-    if (!forumUrl || pageCount === null) return;
-    if (sseActive) return;
+    if (!forumUrl.trim() || sseActive || analysisRequest.current) return;
     setScrapeResult(null);
-    setAnalysisResult("");
-    setScrapeLogs("");
+    setSummary("");
+    setAnswer(null);
+    setAnalysisError(null);
+    setError("");
+    setStatus("");
+    setJob({ forumUrl: forumUrl.trim(), interval: scrapeInterval, maxPages, summarize });
     setSseActive(true);
   };
 
-  const handleAnalyze = async (question = "") => {
-    if (!scrapeResult || !scrapeResult.fullText) return;
-    try {
-      setLoadingAnalyze(true);
-      const response = await fetch(`${API_BASE_URL}/analyze`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json;charset=utf-8" },
-        body: JSON.stringify({ text: scrapeResult.fullText, question }),
-      });
-      const data = await response.json();
-      setAnalysisResult(data.result);
-    } catch (error) {
-      console.error("Fel vid analys:", error);
-    } finally {
-      setLoadingAnalyze(false);
-    }
-  };
+  const finishScrape = useCallback((result, error) => {
+    setScrapeResult(result);
+    setError(error || "");
+    setSseActive(false);
+    if (result && !result.warning && job?.summarize) analyze(result);
+  }, [analyze, job]);
 
-  const handleLogLine = (line) => {
-    setScrapeLogs((prev) => prev + line + "\n");
-  };
-
-  const headerStyle = {
-    background: "url('/FlashGPTTransparentLogo.png') no-repeat center",
-    backgroundSize: "contain", // eller "cover"
-    padding: "100px 0",
-    textAlign: "center",
-    fontSize: "3em",
+  const registerUrl = (url) => {
+    setForumUrl(url);
+    setError("");
+    setStatus("");
   };
 
   return (
-    <div className="container">
-      <h1 style={headerStyle}></h1>
-      <p>Din AI-assistent för flashback.org</p>
-      {/* Använd den separerade ScraperControl-komponenten */}
+    <main className="container">
+      <header className="masthead">
+        <h1 className="app-logo"><img src={`${PUBLIC_BASE}/FlashGPTTransparentLogo.png`} alt="FlashGPT" width="375" height="375" /></h1>
+        <p>Trådanalys för flashback.org</p>
+      </header>
+
       <ScraperControl
         forumUrl={forumUrl}
-        setForumUrl={setForumUrl}
-        fetchThreadInfo={fetchThreadInfo}
-        loadingPageCount={loadingPageCount}
-        pageCount={pageCount}
-        threadTitle={threadTitle}
-        estimatedPosts={estimatedPosts}
+        setForumUrl={registerUrl}
         scrapeInterval={scrapeInterval}
         setScrapeInterval={setScrapeInterval}
         maxPages={maxPages}
         setMaxPages={setMaxPages}
+        summarize={summarize}
+        setSummarize={setSummarize}
         handleScrape={handleScrape}
-        sseActive={sseActive}
+        busy={sseActive || Boolean(pendingAnalysis)}
+        onCancel={sseActive ? () => {
+          setSseActive(false);
+          setStatus("Hämtningen avbröts.");
+        } : null}
       />
+      {error && <p className="error-message notice" role="alert">{error}</p>}
+      <p className="live-status" role="status">{status}</p>
 
-      {sseActive && (
-        <ScraperLogStream
-          forumUrl={forumUrl}
-          interval={scrapeInterval}
-          maxPages={maxPages}
-          onLogLine={(line) => {}}
-          onResult={(result) => {
-            setScrapeResult(result);
-            setSseActive(false);
-          }}
-        />
-      )}
-
-      {scrapeLogs && (
-        <div
-          style={{
-            margin: "20px auto",
-            maxWidth: "650px",
-            backgroundColor: "#111",
-            padding: "20px",
-            borderRadius: "8px",
-            boxShadow: "0 0 10px #00ff00",
-            textAlign: "left",
-            whiteSpace: "pre-wrap",
-          }}
-        >
-          <h2 style={{ marginTop: "0" }}>Skraplogg</h2>
-          {scrapeLogs}
-        </div>
-      )}
+      {job && <ScraperLogStream job={job} active={sseActive} onFinish={finishScrape} />}
 
       {scrapeResult && (
-        <>
+        <section className="thread-workspace" aria-labelledby="thread-heading">
+          <header className="thread-heading">
+            <h2 id="thread-heading" tabIndex={-1} ref={resultHeading}>
+              {scrapeResult.threadTitle || "Hämtad tråd"}
+            </h2>
+            <p>
+              {scrapeResult.posts.length} inlägg från {scrapeResult.pagesFetched} {scrapeResult.pagesFetched === 1 ? "sida" : "sidor"}
+              {scrapeResult.pagesFetched < scrapeResult.pagesPlanned && ` av ${scrapeResult.pagesPlanned} valda`}
+            </p>
+          </header>
+          {scrapeResult.warning && <p className="notice warning-message" role="alert">{scrapeResult.warning}</p>}
           <AnalysisPanel
-            onAnalyze={handleAnalyze}
-            analysisResult={analysisResult}
-            loadingAnalyze={loadingAnalyze}
-            tokenInfo={scrapeResult?.tokenInfo}
-            posts={scrapeResult?.posts}
-          />
-          <ForumThread
+            onAnalyze={(question) => analyze(scrapeResult, question)}
             posts={scrapeResult.posts}
-            tokenInfo={scrapeResult.tokenInfo}
+            summary={summary}
+            answer={answer}
+            analysisError={analysisError}
+            pendingAnalysis={pendingAnalysis}
           />
-        </>
+          <ForumThread posts={scrapeResult.posts} />
+        </section>
       )}
-    </div>
+    </main>
   );
 }
 

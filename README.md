@@ -1,103 +1,63 @@
-# FlashGPT - Din AI-assistent för flashback.org
+# FlashGPT
 
-<p align="center">
-  <img src="FlashGPT1.png" alt="FlashGPT Gränssnitt" width="45%">
-  <img src="FlashGPT2.png" alt="Exempel på analys" width="45%">
-</p>
+FlashGPT hämtar inlägg från Flashback och kan sammanfatta diskussionen eller besvara en fråga om den med OpenAI eller Gemini.
 
+| Hämta en tråd | Läs sammanfattningen och källorna |
+| --- | --- |
+| ![FlashGPT med trådlänk och populära trådar](FlashGPT1.png) | ![FlashGPT med en sammanfattning, klickbara hänvisningar, citat och svar](FlashGPT2.png) |
 
-**FlashGPT** är ett verktyg för att snabbt analysera och sammanfatta forumtrådar på **Flashback**. Istället för att manuellt plöja igenom hundratals inlägg kan du skrapa trådar och få en sammanfattning direkt. Perfekt för att snabbt få en överblick över heta diskussioner.
+Skärmbilderna använder tråden [Hur fångar jag en korpunge?](https://www.flashback.org/t3658119) som exempel. Inläggstexterna är förkortade och omskrivna.
 
-## Funktioner
+Klistra in en trådlänk eller välj en populär tråd. **Hämta och sammanfatta** startar båda stegen. Sammanfattningen kan följas upp med frågor, och klickbara inläggsnummer öppnar den hämtade källtexten.
 
-- ** Skrapa valfria Flashback-trådar** – Ange en URL och få en sammanfattning.
-- ** Populära trådar** – Få en lista över de mest aktiva trådarna just nu.
-- ** AI-analys** – Använder **OpenAI** och **Gemini** för att generera sammanfattningar.
-- ** Snabb & effektiv** – Slipp läsa 1000+ inlägg, få kärnan direkt.
+## Lokal utveckling med liveuppdatering
 
-##  Installation & Körning
+Använd Node.js 24 LTS. Öppna två PowerShell-terminaler i projektroten.
 
-### 1️ Klona repot
-```sh
+```powershell
 git clone https://github.com/elfgren89/FlashGPT.git
 cd FlashGPT
 ```
 
-### 2️ Lägg till API-nycklar i `.env`
-Skapa en `.env`-fil i `backend/` baserat på `.env.example` och fyll i dina egna API-nycklar för OpenAI och Gemini.
+**Terminal 1 · Backend**
 
-```env
-OPENAI_API_KEY=din_openai_nyckel
-GEMINI_API_KEY=din_gemini_nyckel
-```
-
----
-
-###  3️ Kör manuellt (utan Docker)
-Om du vill köra direkt på din dator:
-
-#### Backend
-```sh
+```powershell
 cd backend
-npm install
-node server.js
+npm.cmd ci
+npm.cmd run dev
 ```
 
-#### Frontend
-```sh
+**Terminal 2 · Frontend**
+
+```powershell
 cd frontend
-npm install
-npm start
+npm.cmd ci
+$env:REACT_APP_API_BASE_URL = "/api"
+npm.cmd start
 ```
 
-### 4 Öppna i webbläsaren
-- **Frontend** körs på: [http://localhost:3000](http://localhost:3000)
-- **Backend** körs på: [http://localhost:5000](http://localhost:5000)
+Öppna [localhost:3000](http://localhost:3000). React uppdaterar sidan när du sparar och Node startar om backend vid kodändringar. Frontend skickar API-anrop via utvecklingsproxyn till port 5000. Inställningen i terminalen åsidosätter ett eventuellt äldre värde i `frontend/.env`.
 
----
+Hämtning av trådar fungerar utan AI-nyckel. För analys behöver du en nyckel i `backend/.env`. Om filen saknas, kopiera `backend/.env.example`. Fyll i `OPENAI_API_KEY` för OpenAI eller sätt `USE_GEMINI=true` och fyll i `GEMINI_API_KEY` för Gemini. Du kan ändra modell med `OPENAI_MODEL` eller `GEMINI_MODEL`. Starta om backend efter ändringar i `.env`. När du begär en analys skickas de hämtade inläggen till den valda leverantören.
 
+## Docker
 
-## Användning med Docker Hub
+Starta Docker Desktop med Linux-containrar och kör i projektroten.
 
-Om du vill använda den färdigbyggda versionen från **Docker Hub**:
-
-**Ladda ner FlashGPT direkt från Docker Hub**
-```sh
-docker pull elfgren89/flashgpt:latest
-
-```
-**Kör igång FlashGPT**
-```sh
-docker run -d --name flashgpt -p 3000:3000 -p 5000:5000 -e GEMINI_API_KEY=your_gemini_key_here -e USE_GEMINI=true elfgren89/flashgpt
-
-```
-(Byt ut your_gemini_key_here till din faktiska nyckel! Gratis nyckel kan hämtas här: https://aistudio.google.com/app/apikey)
-
-
-
-
-
----
-
-## Användning med Docker
-
-### Bygg & starta lokalt (utan att använda Docker Hub)
-Om du vill köra lokalt utan att hämta från Docker Hub:
-
-```sh
-docker build -t elfgren89/flashgpt -f Dockerfile .
-docker-compose -p flashgpt up -d --build
+```powershell
+docker compose up --build -d
 ```
 
+Öppna [localhost:3000](http://localhost:3000). Compose bygger den lokala källkoden och Express serverar både frontend och API från samma container. API-nyckeln läses från `backend/.env` vid start om filen finns. Kör kommandot igen för att bygga in nya ändringar. Kör `docker compose down` för att stoppa containern.
 
+## Tester
 
-## Teknisk översikt
+Kör kommandona från projektroten efter att beroendena installerats.
 
-| Komponent   | Teknologi |
-|-------------|----------|
-| **Frontend**  | React|
-| **Backend**   | Node.js, Express, Cheerio (för web scraping) |
-| **Datakällor** | Flashback.org |
-| **AI-modeller** | OpenAI GPT & Gemini |
+```powershell
+npm.cmd --prefix backend test
+npm.cmd --prefix frontend test -- --watchAll=false --runInBand
+npm.cmd --prefix frontend run build
+```
 
----
+Backendtesterna använder simulerade Flashback- och AI-svar. FlashGPT gör högst ett Flashback-anrop åt gången och pausar vid avvisad åtkomst, hastighetsbegränsning eller tillfällig otillgänglighet. Vid avbrott från Flashback kan redan hämtade inlägg fortfarande analyseras.

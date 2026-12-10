@@ -1,237 +1,236 @@
-/* File: backend/scraper.js */
 const axios = require("axios");
 const cheerio = require("cheerio");
-const iconv = require("iconv-lite");
-const http = require("http");
-const https = require("https");
-const { sleep, randomDelay } = require('./utils');
+const { setTimeout: sleep } = require("node:timers/promises");
 
-// Remove Puppeteer-related code and configurations
-const MAX_CONCURRENT_SCRAPES = process.env.MAX_CONCURRENT_SCRAPES || 3;
-const SCRAPE_TIMEOUT = process.env.SCRAPE_TIMEOUT_MS || 30000;
+const FLASHBACK = "https://www.flashback.org";
+const threadPath = /^(\/t[1-9]\d*)(?:p(\d+))?\/?$/;
+const client = axios.create({
+  headers: { "User-Agent": "FlashGPT/1.0", Accept: "text/html" },
+  responseType: "arraybuffer",
+  timeout: 10000,
+  maxContentLength: 4 * 1024 * 1024,
+  maxRedirects: 0,
+});
 
-// Circuit breaker for scraping to prevent overwhelming the server
-class ScrapingCircuitBreaker {
-  constructor(maxConcurrent = MAX_CONCURRENT_SCRAPES) {
-    this.maxConcurrent = maxConcurrent;
-    this.currentConcurrent = 0;
-    this.queue = [];
-  }
+let pending = Promise.resolve();
+let nextRequestAt = 0;
+let pauseUntil = 0;
+let pauseReason = "";
+let lastPreview;
 
-  async execute(task) {
-    return new Promise((resolve, reject) => {
-      const wrappedTask = async () => {
-        this.currentConcurrent++;
-        try {
-          const result = await Promise.race([
-            task(),
-            new Promise((_, reject) =>
-              setTimeout(() => reject(new Error('Scraping timeout')), SCRAPE_TIMEOUT)
-            )
-          ]);
-          resolve(result);
-        } catch (error) {
-          reject(error);
-        } finally {
-          this.currentConcurrent--;
-          this.processQueue();
-        }
-      };
-
-      if (this.currentConcurrent < this.maxConcurrent) {
-        wrappedTask();
-      } else {
-        this.queue.push(wrappedTask);
-      }
-    });
-  }
-
-  processQueue() {
-    while (this.currentConcurrent < this.maxConcurrent && this.queue.length) {
-      const task = this.queue.shift();
-      task();
-    }
-  }
+function flashbackError(status, message, retryAfter) {
+  return Object.assign(new Error(message), { status, retryAfter, publicMessage: message });
 }
 
-const scrapingCircuitBreaker = new ScrapingCircuitBreaker();
+function normalizeThreadUrl(input) {
+  const invalid = () => flashbackError(400, "Ange en giltig Flashback-trådlänk, till exempel https://www.flashback.org/t1234567.");
+  if (typeof input !== "string") throw invalid();
 
-/**
- * Hämtar trådinformation (totalt antal sidor och trådtitel) med Puppeteer.
- * Förväntar sig att sidan innehåller:
- *   - Ett <span> med klassen "select2-selection__placeholder" som visar tex "Sidan 1 av 1025"
- *   - Trådtiteln i ".page-title h1 a"
- * @param {string} url - URL för trådens första sida.
- * @returns {Object} - { maxPageCount: number|null, threadTitle: string|null }
- */
-async function fetchThreadInfo(url) {
+  let url;
   try {
-    const axiosInstance = axios.create({
-      httpAgent: new http.Agent({ keepAlive: true }),
-      httpsAgent: new https.Agent({ keepAlive: true }),
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-        "Accept-Language": "sv-SE,sv;q=0.9,en-US;q=0.8,en;q=0.7"
-      },
-      responseType: "arraybuffer",
-      timeout: 10000,
-    });
-
-    const response = await axiosInstance.get(url);
-    const html = iconv.decode(response.data, "latin1");
-    const $ = cheerio.load(html);
-    
-    let maxPageCount = 1;
-    let threadTitle = null;
-    
-    // Updated pagination detection that works with static HTML
-    const paginationLinks = $(".pagination a[href*='p']");
-    if (paginationLinks.length > 0) {
-      // Get the last pagination link's page number
-      const lastPageHref = paginationLinks.last().attr("href");
-      const match = lastPageHref.match(/p(\d+)$/);
-      if (match) {
-        maxPageCount = parseInt(match[1], 10);
-      }
-    } else {
-      // Fallback to original Puppeteer-style detection
-      const pageCountText = $("span.select2-selection__placeholder").text();
-      const pageMatch = pageCountText.match(/av\s+(\d+)/i);
-      if (pageMatch) {
-        maxPageCount = parseInt(pageMatch[1], 10);
-      }
-    }
-
-    // Get thread title
-    threadTitle = $(".page-title h1 a").text().trim() || 
-                 $("h1.entry-title").text().trim(); // Fallback selector
-
-    return { 
-      maxPageCount: Math.max(maxPageCount, 1), // Ensure at least 1 page
-      threadTitle 
-    };
-  } catch (error) {
-    console.error("Error fetching thread info:", error.message);
-    return { maxPageCount: 1, threadTitle: null };
+    url = new URL(input);
+  } catch {
+    throw invalid();
   }
+
+  const match = url.pathname.match(threadPath);
+  if (!match || !["http:", "https:"].includes(url.protocol) ||
+      !["flashback.org", "www.flashback.org"].includes(url.hostname) ||
+      url.username || url.password || url.port) {
+    throw invalid();
+  }
+  return FLASHBACK + match[1];
 }
 
-/**
- * Hämtar en enskild sida.
- * @param {number} pageNumber - Sidnummer att hämta.
- * @param {string} url - Bas-URL för tråden.
- * @param {Object} axiosInstance - Den konfigurerade Axios-instansen.
- * @returns {Object} - { page: number, posts: Array, [error]: string }
- */
-async function fetchPage(pageNumber, url, axiosInstance) {
-  const pageUrl = pageNumber === 1 ? url : `${url}p${pageNumber}`;
-  try {
-    const response = await axiosInstance.get(pageUrl);
-    const html = iconv.decode(response.data, "latin1");
-    const $ = cheerio.load(html);
-    let pagePosts = [];
-    $("div.post").each((i, elem) => {
-      const content = $(elem).find(".post_message").text().trim();
-      let postNumber = $(elem).find("a[id^='postcount']").text().trim();
-      if (!postNumber) postNumber = "Okänt";
-      if (content) {
-        pagePosts.push({ postNumber, content, page: pageNumber });
-      }
-    });
-    return { page: pageNumber, posts: pagePosts };
-  } catch (error) {
-    return { page: pageNumber, posts: [], error: error.message };
-  }
-}
-
-/**
- * Skrapar en forumtråd från Flashback Forum med paginering.
- * Sidorna bearbetas i kontrollerade parallella grupper för att snabba upp skrapningen utan att bli upptäckt.
- *
- * @param {string} url - Bas-URL för tråden (utan sidnummer).
- * @param {number} interval - Hur många sidor att hoppa över mellan skrapningar (standard 1 = alla sidor).
- * @param {number} delay - Grundläggande fördröjning (ms) mellan grupper (standard 2000 ms).
- * @param {number|null} maxPages - Max antal sidor att skrapa (null = ingen gräns).
- * @param {function} [logCallback] - Valfri callback för loggning.
- * @returns {Object} - { posts: Array, logMessages: Array }
- */
-async function scrapeForumThread(url, interval = 1, delay = 2000, maxPages = null, logCallback = null) {
-  let posts = [];
-  let logMessages = [];
-
-  const pushLog = (msg) => {
-    if (!msg) return;
-    logMessages.push(msg);
-    console.log(msg);
-    if (typeof logCallback === "function") {
-      logCallback(msg);
+function fetchFlashbackPage(url, signal, spacing = 1000) {
+  const request = pending.then(async () => {
+    signal?.throwIfAborted();
+    if (pauseUntil > Date.now()) {
+      const seconds = Math.ceil((pauseUntil - Date.now()) / 1000);
+      throw flashbackError(429, `${pauseReason} Försök igen om tidigast ${seconds} sekunder.`, seconds);
     }
-  };
 
-  // Hämta trådinformation (antal sidor och titel)
-  let { maxPageCount, threadTitle } = await fetchThreadInfo(url);
-  if (maxPageCount !== null) {
-    pushLog(`Totalt antal sidor: ${maxPageCount}`);
-  } else {
-    pushLog("Kunde inte läsa totalt antal sidor. Fortsätter med 1 sida.");
-    maxPageCount = 1;
-  }
-  if (threadTitle) {
-    pushLog(`Trådtitel: ${threadTitle}`);
-  }
+    const wait = nextRequestAt - Date.now();
+    if (wait > 0) await sleep(wait, undefined, { signal });
+    nextRequestAt = Date.now() + spacing;
 
-  // Bygg en lista med sidnummer att hämta.
-  const pageNumbers = [];
-  for (let p = 1; p <= maxPageCount; p += interval) {
-    pageNumbers.push(p);
-    if (maxPages !== null && pageNumbers.length >= maxPages) break;
-  }
-
-  // Skapa en Axios-instans med keep-alive och browser-liknande headers.
-  const axiosInstance = axios.create({
-    httpAgent: new http.Agent({ keepAlive: true }),
-    httpsAgent: new https.Agent({ keepAlive: true }),
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-      "Accept-Language": "sv-SE,sv;q=0.9,en-US;q=0.8,en;q=0.7"
-    },
-    responseType: "arraybuffer",
-    timeout: 10000,
+    try {
+      const timeout = AbortSignal.timeout(10000);
+      const response = await client.get(url, {
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      const charset = response.headers["content-type"]?.match(/charset="?([^\s;"]+)/i)?.[1];
+      return cheerio.loadBuffer(Buffer.from(response.data), {
+        encoding: { transportLayerEncodingLabel: charset },
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      const status = error.response?.status;
+      if ([403, 429, 503].includes(status)) {
+        const retryAfter = error.response.headers["retry-after"]?.trim();
+        const delay = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+        const seconds = Math.ceil((Number.isFinite(delay) ? Math.max(delay, 1000) : 60000) / 1000);
+        pauseUntil = Date.now() + seconds * 1000;
+        pauseReason = {
+          403: "Flashback nekade åtkomst.",
+          429: "Flashback begränsar antalet förfrågningar.",
+          503: "Flashback är tillfälligt otillgängligt.",
+        }[status];
+        throw flashbackError(429, `${pauseReason} Försök igen om tidigast ${seconds} sekunder.`, seconds);
+      }
+      if (status === 404) throw flashbackError(404, "Sidan finns inte på Flashback.");
+      throw flashbackError(502, "Kunde inte hämta sidan från Flashback.");
+    }
   });
 
-  // Definiera hur många sidor som hämtas parallellt.
-  const concurrencyLimit = 3;
-
-  for (let i = 0; i < pageNumbers.length; i += concurrencyLimit) {
-    const batch = pageNumbers.slice(i, i + concurrencyLimit);
-    // Logga "Skrapar sida ..." i ordning innan vi startar förfrågningarna.
-    batch.forEach(p => {
-      const pageUrl = p === 1 ? url : `${url}p${p}`;
-      pushLog(`Skrapar sida ${p}: ${pageUrl}`);
-    });
-
-    // Hämta sidorna parallellt.
-    const batchResults = await Promise.all(
-      batch.map(p => scrapingCircuitBreaker.execute(() => fetchPage(p, url, axiosInstance)))
-    );
-    // Sortera resultaten efter sidnummer, ifall de skulle komma i fel ordning.
-    batchResults.sort((a, b) => a.page - b.page);
-    batchResults.forEach(result => {
-      if (result.error) {
-        pushLog(`Fel vid skrapning av sida ${result.page}: ${result.error}`);
-      } else {
-        pushLog(`Hittade ${result.posts.length} inlägg på sida ${result.page}.`);
-      }
-      posts = posts.concat(result.posts);
-    });
-
-    const randomDelayTime = randomDelay(delay);
-    pushLog(`Väntar ${randomDelayTime} ms innan nästa skrapning...`);
-    await sleep(randomDelayTime);
-  }
-  return { posts, logMessages };
+  // Keep the queue moving when a request fails or is cancelled.
+  pending = request.catch(() => {});
+  return request;
 }
 
-module.exports = { scrapeForumThread, fetchThreadInfo };
+function readThreadInfo($, url) {
+  let maxPageCount = 1;
+  $(".pagination a[href], a[rel='last'][href]").each((_, link) => {
+    const href = $(link).attr("href");
+    if (!URL.canParse(href, url)) return;
+    const match = new URL(href, url).pathname.match(threadPath);
+    if (match && FLASHBACK + match[1] === url) {
+      const page = Number(match[2]);
+      if (Number.isSafeInteger(page)) maxPageCount = Math.max(maxPageCount, page);
+    }
+  });
+  const pageCountText = $("span.select2-selection__placeholder").first().text();
+  const match = pageCountText.match(/av\s+(\d+(?:[ \u00a0]\d{3})*)/i);
+  if (match) {
+    const page = Number(match[1].replace(/\s/g, ""));
+    if (Number.isSafeInteger(page)) maxPageCount = Math.max(maxPageCount, page);
+  }
+
+  const threadTitle = $(".page-title h1 a, h1.entry-title").first().text().trim() ||
+    $("meta[property='og:title']").attr("content")?.trim() || null;
+  return { maxPageCount, threadTitle };
+}
+
+function compactPostText(text) {
+  return text.replace(/\r\n?/g, "\n").replace(/\n(?:[^\S\n]*\n)+/g, "\n\n").trim();
+}
+
+function readPostParts($, message) {
+  const parts = [];
+  let buffer = "";
+  const flushText = () => {
+    const text = compactPostText(buffer);
+    if (text) parts.push({ type: "text", text });
+    buffer = "";
+  };
+  const visit = (node) => {
+    if (node.type === "text") {
+      buffer += node.data;
+      return;
+    }
+    if (node.type !== "tag") return;
+
+    const element = $(node);
+    if (element.is(".post-bbcode-quote-wrapper")) {
+      const quote = element.children(".post-bbcode-quote").first();
+      if (quote.length) {
+        flushText();
+        const attribution = quote.children().first().not(".post-clamped-text").text().trim();
+        const author = attribution.match(/^Ursprungligen postat av\s+(.+)/s)?.[1]?.trim();
+        let body = quote.children(".post-clamped-text").first();
+        if (!body.length) {
+          body = quote.clone();
+          if (author) body.children().first().remove();
+        }
+        const text = compactPostText(body.text());
+        if (text) parts.push({ type: "quote", text, ...(author && { author }) });
+        return;
+      }
+    }
+
+    const block = ["div", "p", "li", "pre"].includes(node.name);
+    if (block) buffer += "\n";
+    node.children.forEach(visit);
+    if (block) buffer += "\n";
+  };
+  message.contents().toArray().forEach(visit);
+  flushText();
+  return parts;
+}
+
+function readPosts($, page) {
+  const posts = [];
+  $("div.post").each((_, element) => {
+    const message = $(element).find(".post_message").first();
+    message.find("br").replaceWith("\n");
+    const parts = readPostParts($, message);
+    if (parts.length) {
+      const postNumber = $(element).find("a[id^='postcount']").first().text().trim() || "Okänt";
+      const quoted = parts.some((part) => part.type === "quote");
+      const content = parts.map((part) => part.type === "quote"
+        ? `Citat${part.author ? ` från ${part.author}` : ""}:\n${part.text}`
+        : part.text).join("\n\n");
+      posts.push({ postNumber, content, page, ...(quoted && { parts }) });
+    }
+  });
+  if (!posts.length) throw flashbackError(502, "Flashback-sidan innehöll inga läsbara inlägg.");
+  return posts;
+}
+
+async function fetchThreadInfo(input, signal) {
+  const url = normalizeThreadUrl(input);
+  const $ = await fetchFlashbackPage(url, signal);
+  const posts = readPosts($, 1);
+  const info = readThreadInfo($, url);
+  lastPreview = { url, posts, info, expires: Date.now() + 30000 };
+  return info;
+}
+
+async function scrapeForumThread(input, interval = 1, delay = 1000, maxPages = null, onLog, signal) {
+  const url = normalizeThreadUrl(input);
+  if (!Number.isSafeInteger(interval) || interval < 1 ||
+      (maxPages !== null && (!Number.isSafeInteger(maxPages) || maxPages < 1))) {
+    throw flashbackError(400, "Sidintervall och sidgräns måste vara positiva heltal.");
+  }
+
+  signal?.throwIfAborted();
+  const preview = lastPreview?.url === url && lastPreview.expires > Date.now() ? lastPreview : null;
+  if (preview) lastPreview = undefined;
+
+  const firstPage = preview ? null : await fetchFlashbackPage(url, signal, delay);
+  const posts = preview?.posts ?? readPosts(firstPage, 1);
+  const { maxPageCount, threadTitle } = preview?.info ?? readThreadInfo(firstPage, url);
+  const pagesPlanned = Math.min(Math.floor((maxPageCount - 1) / interval) + 1, maxPages ?? Infinity);
+  const logMessages = [];
+  const log = (message) => {
+    logMessages.push(message);
+    onLog?.(message);
+  };
+
+  log(`Hämtar ${pagesPlanned} av ${maxPageCount} sidor.`);
+  if (threadTitle) log(`Trådtitel: ${threadTitle}`);
+  log(`Hittade ${posts.length} inlägg på sida 1.`);
+
+  let pagesFetched = 1;
+  let warning = null;
+  for (let index = 1; index < pagesPlanned; index++) {
+    signal?.throwIfAborted();
+    const page = 1 + index * interval;
+    log(`Hämtar sida ${page}.`);
+    try {
+      const $ = await fetchFlashbackPage(`${url}p${page}`, signal, delay);
+      const pagePosts = readPosts($, page);
+      posts.push(...pagePosts);
+      pagesFetched++;
+      log(`Hittade ${pagePosts.length} inlägg på sida ${page}.`);
+    } catch (error) {
+      signal?.throwIfAborted();
+      warning = `Hämtningen avbröts på sida ${page}. ${error.publicMessage || "Ett fel uppstod."}`;
+      log(warning);
+      break;
+    }
+  }
+  return { posts, logMessages, pagesFetched, pagesPlanned, threadTitle, warning };
+}
+
+module.exports = { FLASHBACK, normalizeThreadUrl, fetchFlashbackPage, scrapeForumThread, fetchThreadInfo };
